@@ -26,7 +26,7 @@ import { emptyStats, loadStats, recordGame } from './js/stats.js';
 import { SOUNDS, renderSound } from './js/sound.js';
 import { createShow, advance, isOver } from './js/celebrate.js';
 import { newCode, cleanCode, linkPair } from './js/net.js';
-import { createHost, createGuest, cleanMove, seatView, sameState, deniedText } from './js/wifi.js';
+import { createHost, createGuest, cleanMove, seatView, sameState, deniedText, backupOf, restoreGame } from './js/wifi.js';
 
 const results = [];
 const notes = [];
@@ -863,6 +863,102 @@ await testAsync('wifi: another version, a full game and a game under way are tur
   await createGuest({ name: 'Di', token: 'tab3', version: V, connect }).join().catch(error => (said = error.message));
   equal(said, deniedText({ why: 'started' }, V), 'started');
   first.leave();
+});
+
+// A host and guests over in-memory links. Each guest keeps what it hears.
+function wifiTable({ seats = null, quietMs } = {}) {
+  const host = createHost({ name: 'Hana', version: V, seats, quietMs, onmove: () => {} });
+  const guest = (name, token = name) => {
+    const [link, end] = linkPair();
+    host.attach(end);
+    const heard = [];
+    link.onmessage = message => heard.push(message);
+    link.send({ t: 'hello', name, token, version: V });
+    return { link, heard, last: t => heard.filter(message => message.t === t).at(-1) };
+  };
+  return { host, guest };
+}
+
+await testAsync('wifi: a match carried on from the guest\'s phone is hosted from its seat, and the old host comes back by name', async () => {
+  const seats = [{ name: 'Hana', token: null }, { name: 'Gus', token: null, me: true }];
+  const { host, guest } = wifiTable({ seats });
+  equal([host.seat, host.away()], [1, [true, false]], 'Gus hosts; Hana is away');
+  const gus = guest('Gus', 'tab8');
+  const hana = guest('Hana', 'tab9');
+  await tick();
+  equal([host.away(), gus.last('denied').why], [[false, false], 'started'], 'Hana takes her seat back; nobody takes the host\'s');
+  equal(host.saved(), [{ name: 'Hana', token: 'tab9' }, { name: 'Gus', token: null, me: true }], 'saved with the host\'s seat marked');
+  host.share(newMatch({ mode: 'net', players: seats }));
+  await tick();
+  equal([hana.last('state').seat, hana.last('state').host], [0, 1], 'Hana is told who hosts');
+  const lobby = wifiTable();
+  const ann = lobby.guest('Ann');
+  await tick();
+  equal([ann.last('lobby').seat, ann.last('lobby').host], [1, 0], 'the lobby says who hosts');
+  const old = wifiTable({ seats: [{ name: 'Hana', token: null }, { name: 'Gus', token: 'tab8' }] });
+  equal([old.host.seat, old.host.away()], [0, [false, true]], 'a save from before the mark: hosted from the first seat');
+});
+
+await testAsync('wifi: a seat whose link has gone quiet can be taken back by name, a live one cannot', async () => {
+  const { host, guest } = wifiTable({ quietMs: 150 });
+  const ann = guest('Ann', 'tab1');
+  await tick();
+  host.begin();
+  const early = guest('Ann', 'a new tab');
+  await tick();
+  equal([early.last('denied')?.why, ann.link.open], ['started', true], 'refused while her old link is lively');
+  await tick(200);
+  const late = guest('ann', 'another tab');
+  await tick();
+  equal([late.last('denied'), ann.link.open, late.link.open, host.saved()[1]], [undefined, false, true, { name: 'Ann', token: 'another tab' }], 'taken back once it has gone quiet');
+});
+
+await testAsync('wifi: a phone coming back keeps dialling until the host answers, and asks again for a seat still held', async () => {
+  const match = newMatch({ mode: 'net', players: [{ name: 'Hana' }, { name: 'Ann' }] });
+  const host = createHost({ name: 'Hana', version: V, seats: [{ name: 'Hana', token: null }, { name: 'Ann', token: 'old tab' }], quietMs: 200, onmove: () => {}, onchange: () => host.share(match) });
+  const [held, end] = linkPair();
+  host.attach(end);
+  held.send({ t: 'hello', name: 'Ann', token: 'old tab', version: V });
+  await tick();
+  let calls = 0;
+  const { connect } = dialling(host);
+  const ann = createGuest({
+    name: 'Ann',
+    token: 'new tab',
+    version: V,
+    persist: true,
+    retryMs: 15,
+    connect: async () => {
+      calls++;
+      if (calls <= 2) throw new Error('No game has that code.');
+      return connect();
+    },
+  });
+  await ann.join();
+  equal([ann.connected, held.open, calls > 3, host.away()], [true, false, true, [false, false]], 'in, after failures and a refusal');
+
+  let tries = 0;
+  const waiting = createGuest({ name: 'Bob', token: 'b', version: V, persist: true, retryMs: 60000, connect: async () => { tries++; throw new Error('No game has that code.'); } });
+  waiting.join();
+  await tick();
+  waiting.nudge();
+  await tick();
+  equal(tries, 2, 'nudge dials at once');
+  waiting.stop();
+
+  const ended = createGuest({ name: 'Cy', token: 'c', version: V, persist: true, connect: dialling(createHost({ name: 'Hana', version: '0.9.0', onmove: () => {} })).connect });
+  let said = '';
+  await ended.join().catch(error => (said = error.message));
+  equal(said, deniedText({ why: 'version', version: '0.9.0' }, V), 'but another version stops it');
+});
+
+test('wifi: the match a guest is sent is the whole match, so restoring it is a copy', () => {
+  const match = newMatch({ mode: 'net', players: [{ name: 'Hana' }, { name: 'Ann' }] });
+  drop(match, 0, 3);
+  match.net = { code: 'KQZT', seats: [] };
+  const whole = restoreGame(seatView(match));
+  const { net, ...rest } = match;
+  equal([whole, backupOf(match)], [rest, null], 'all but the host\'s notes');
 });
 
 test('wifi: codes are four letters with no I or O, and typing is forgiven', () => {

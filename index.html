@@ -124,6 +124,12 @@
       <div class="score" data-side="0"><i></i><span class="who"><span class="name"></span><span class="note"></span></span><span class="points"></span></div>
       <div class="score" data-side="1"><i></i><span class="who"><span class="name"></span><span class="note"></span></span><span class="points"></span></div>
     </div>
+    <button id="btn-game-code" class="icon-btn" aria-label="Wi-Fi game: the code and who is in touch" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path class="line" d="M3 9.5a13 13 0 0 1 18 0M6.2 12.9a8.4 8.4 0 0 1 11.6 0M9.4 16.2a3.8 3.8 0 0 1 5.2 0"/>
+        <circle cx="12" cy="19.4" r="1.5"/>
+      </svg>
+    </button>
   </header>
 
   <div id="board" class="board"></div>
@@ -156,6 +162,7 @@
     <button id="btn-share" class="btn share" hidden>Share link</button>
     <ul id="wifi-players" class="wifi-players" aria-label="Players" hidden></ul>
     <p id="wifi-status" class="wifi-status" aria-live="polite"></p>
+    <button id="btn-take-over" class="btn" hidden>Host the match from this phone</button>
     <div class="row">
       <button id="btn-wifi-cancel" class="btn">Cancel</button>
       <button id="btn-wifi-go" class="btn primary">Start</button>

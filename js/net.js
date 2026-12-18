@@ -36,13 +36,17 @@ const parse = text => {
 // A link over any carrier: `post(text)` sends, `end()` hangs up. The owner
 // sets onmessage(message) and onclose(). `receive(text)` is the carrier's
 // way in. Both sides ping, so a link that goes quiet is closed rather than
-// left hanging; `ping: false` is for the tests' links.
+// left hanging; `ping: false` is for the tests' links. `heard` is when the
+// link last heard anything, pings included.
 function makeLink(post, end, { ping = true } = {}) {
   let heard = Date.now();
   const link = {
     open: true,
     onmessage: null,
     onclose: null,
+    get heard() {
+      return heard;
+    },
     send(message) {
       if (link.open) post(JSON.stringify(message));
     },
@@ -50,6 +54,14 @@ function makeLink(post, end, { ping = true } = {}) {
       heard = Date.now();
       const message = parse(text);
       if (link.open && message && message.t !== 'ping') link.onmessage?.(message);
+    },
+    ping() {
+      if (link.open) post('{"t":"ping"}');
+    },
+    // Closes the link if it has heard nothing for too long. True while open.
+    check() {
+      if (link.open && Date.now() - heard > LOST_MS) link.close();
+      return link.open;
     },
     close() {
       if (!link.open) return;
@@ -60,12 +72,7 @@ function makeLink(post, end, { ping = true } = {}) {
       link.onclose?.();
     },
   };
-  const timer = ping
-    ? setInterval(() => {
-        if (Date.now() - heard > LOST_MS) link.close();
-        else post('{"t":"ping"}');
-      }, PING_MS)
-    : 0;
+  const timer = ping ? setInterval(() => link.check() && link.ping(), PING_MS) : 0;
   live.add(link);
   return link;
 }
@@ -76,6 +83,22 @@ const live = new Set();
 addEventListener('pagehide', () => {
   for (const link of [...live]) link.close();
 });
+
+// Rooms that may have lost the server: each can try to get it back.
+const rooms = new Set();
+
+// The page is back (shown again, or online again), after its timers may
+// have slept. Each link says it is here; a moment later, once anything that
+// came meanwhile has been read, a link that has heard nothing for too long
+// is closed rather than left until its next ping. A room that lost the
+// server tries to get it back at once.
+export function wake() {
+  for (const link of [...live]) link.ping();
+  setTimeout(() => {
+    for (const link of [...live]) link.check();
+  }, 2000);
+  for (const room of rooms) room.wake();
+}
 
 // Two links joined to each other, for the tests. Messages arrive a moment
 // after they are sent, as they would over a network.
@@ -95,13 +118,16 @@ const NO_HOST = "Could not reach the host's phone. Check you are both on the sam
 
 // Opens a room for others to join, under `code` (reopening a saved game) or
 // else a new one. onlink(link) hears of each phone that joins. Resolves to
-// { code, close() } once phones can find it.
-export async function openRoom({ code = null, onlink }) {
+// { code, close() } once phones can find it. A saved code still held by
+// another phone fails with `taken` set, as that phone may be hosting the
+// game now. onlost() hears, later, that the server gave the code to another
+// phone while this one was away from it; the room goes on trying for it.
+export async function openRoom({ code = null, onlink, onlost = () => {} }) {
   const attempts = code ? 8 : 5;
   for (let attempt = 1; ; attempt++) {
     const tried = code ?? newCode();
     try {
-      return await (local ? localRoom : peerRoom)(tried, onlink);
+      return await (local ? localRoom : peerRoom)(tried, onlink, onlost);
     } catch (error) {
       if (error.taken && attempt < attempts) {
         // A new code: just pick another. A saved one is probably still held
@@ -109,7 +135,8 @@ export async function openRoom({ code = null, onlink }) {
         if (code) await new Promise(resolve => setTimeout(resolve, 2000));
         continue;
       }
-      throw error.friendly ? error : failure(error.taken ? "That game's code is still in use. Try again in a minute." : NO_SERVER);
+      if (error.friendly) throw error;
+      throw error.taken ? Object.assign(failure("That game's code is still in use. Try again in a minute."), { taken: true }) : failure(NO_SERVER);
     }
   }
 }
@@ -167,7 +194,7 @@ function wire(conn, onclosed = () => {}) {
   return link;
 }
 
-async function peerRoom(code, onlink) {
+async function peerRoom(code, onlink, onlost) {
   const Peer = await loadPeerJs();
   const peer = await new Promise((resolve, reject) => {
     const peer = new Peer(PREFIX + code, { debug: 0 });
@@ -189,23 +216,33 @@ async function peerRoom(code, onlink) {
     conn.once('open', () => onlink(wire(conn)));
   });
   // Losing the server leaves the phones already joined connected, but no
-  // phone could find the game again: keep trying to get it back.
+  // phone could find the game again: keep trying to get it back. If the
+  // server has given the code to another phone meanwhile, the page hears of
+  // it, as that phone may have taken the game over.
   let retry = 0;
-  const reconnect = () => {
+  const reconnect = (wait = 3000) => {
     clearTimeout(retry);
     retry = setTimeout(() => {
       if (peer.destroyed || !peer.disconnected) return;
       peer.reconnect();
       reconnect();
-    }, 3000);
+    }, wait);
   };
-  peer.on('disconnected', reconnect);
-  peer.on('error', () => {
+  peer.on('disconnected', () => reconnect());
+  peer.on('error', error => {
+    if (error?.type === 'unavailable-id') onlost();
     if (peer.disconnected) reconnect();
   });
+  const room = {
+    wake() {
+      if (!peer.destroyed && peer.disconnected) reconnect(0);
+    },
+  };
+  rooms.add(room);
   return {
     code,
     close() {
+      rooms.delete(room);
       clearTimeout(retry);
       peer.destroy();
     },

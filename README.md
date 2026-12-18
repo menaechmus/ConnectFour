@@ -30,7 +30,11 @@ Each person plays on their own phone, and one phone, the host's, keeps the match
 - The host's match length and hints settings apply to both. Sound is set on each phone. There is no Undo in a game between people.
 - Screens stay on during a Wi-Fi game, because a phone that goes to sleep drops out.
 - A phone that drops out (it slept, switched apps, reloaded, or lost the Wi-Fi) reconnects by itself and takes back its seat. While it is gone, its name is dimmed on the other phone. When it is that player's turn, the host's main button can let the computer play for them, after asking, so the match need not wait.
-- If the host's page reloads, it reopens the same match under the same code, and the other phone comes back by itself.
+- A phone that drops out keeps trying to reconnect for as long as it takes, even if the host's phone is away too.
+- If the host's page reloads, it reopens the same match under the same code, and the other phone comes back by itself. Neither phone can move until the other can reach it again.
+- The Wi-Fi button at the top of either phone shows the match's four-letter code in big letters, with **Share link** and whether the other phone is in touch. Use it to bring a phone back in. The menu's **Back to the Wi-Fi game** button shows the code too.
+- After every move, both phones keep a recovery copy of the match in their own storage. A phone that comes back in a new tab, or after the browser was closed, finds **Rejoin game ABCD** on the menu (in Wi-Fi mode). It goes straight back to its seat. The host's phone finds **Resume hosting game ABCD**. A copy is forgotten when the match ends, when the host ends it, or after three days.
+- If the host's phone is gone for good, the other phone can carry the match on. Tap the Wi-Fi button, then **Host the match from this phone**. The match goes on exactly where it was, under the same code. If the old host's phone comes back, it finds the code taken and joins as the other player.
 - When it becomes your turn, your phone chimes, and buzzes if it can.
 - Each phone records every game in its own **Statistics**, under "Between people". Only the host can start another match.
 - A phone running an older copy of the game is asked to reload.

@@ -9,13 +9,13 @@ import { ask, cancelThinking, startThinker } from './thinker.js';
 import { emptyStats, loadStats, recordGame } from './stats.js';
 import { playSound, setMuted, unlockSound } from './sound.js';
 import { startParty } from './celebrate.js';
-import { openRoom, joinRoom, cleanCode, CODE_LENGTH } from './net.js';
-import { createHost, createGuest, cleanName, sameState, deniedText, MAX_PLAYERS, NAME_LENGTH } from './wifi.js';
+import { openRoom, joinRoom, cleanCode, wake, CODE_LENGTH } from './net.js';
+import { createHost, createGuest, cleanName, sameState, deniedText, restoreGame, MAX_PLAYERS, NAME_LENGTH } from './wifi.js';
 
 // Shown in the About box. Bump both with every release: a browser still
 // running a cached copy of this file then shows the old number.
-const VERSION = '1.2.0';
-const RELEASED = '1 November 2026';
+const VERSION = '1.3.0';
+const RELEASED = '17 December 2026';
 
 const AI_DELAY = 500; // the least time between a disc landing and the computer's reply
 const FALL_MS = 420; // a disc falling the whole height of the board
@@ -34,6 +34,9 @@ const STATS_KEY = 'connectfour.stats';
 const RECORDED_KEY = 'connectfour.recorded'; // the last Wi-Fi game in this phone's statistics
 const WIFI_KEY = 'connectfour.wifi'; // per tab: this tab's part in a Wi-Fi game, for a reload
 const TOKEN_KEY = 'connectfour.token'; // per tab: how the host knows this tab again
+const RECOVERY_KEY = 'connectfour.recovery'; // this phone's latest copy of its Wi-Fi match, to carry it on if lost
+const RECOVERY_MS = 3 * 24 * 60 * 60 * 1000; // a copy older than this is forgotten
+const LOST_HINT_MS = 30000; // a guest out of touch this long is told it can host the match instead
 
 const $ = id => document.getElementById(id);
 
@@ -117,7 +120,9 @@ let gameSearches = null; // and all its moves this game: { key, moves, nodes, de
 let standing = false; // the host has asked the computer to play for the other phone
 let undoStats = null; // the statistics, as text, from before the game just finished
 // A Wi-Fi game (see the section of that name below).
-let session = null; // this phone's part: { role: 'host', host, room, code, trouble } or { role: 'guest', guest, code, players }
+// this phone's part: { role: 'host', host, room, code, trouble, held, probing }
+// or { role: 'guest', guest, code, players, hostSeat, lostAt }
+let session = null;
 let me = 0; // this phone's side in it
 let away = []; // sides whose phones are out of touch
 let sent = false; // a guest's move is with the host, and not yet answered
@@ -127,6 +132,7 @@ let notice = ''; // why the host refused this phone's last move
 let wifiBox = null; // what the Wi-Fi box shows: 'host', 'join' or 'ended'
 let wifiNote = { text: '', warn: false }; // its status line
 let waitingCode = ''; // a shared link's code, while the name is still to type
+let lostTimer = 0; // tells a guest, once out of touch for a while, that it can host instead
 
 setMuted(!settings.sound);
 
@@ -138,6 +144,13 @@ const isGuest = () => wifiGame() && session?.role === 'guest';
 const liveWifi = () => Boolean(session) && wifiGame();
 // A guest whose link to the host has gone can only wait for it to come back.
 const linkDown = () => isGuest() && !session.guest.connected;
+// The side of the phone hosting this phone's Wi-Fi match: usually the
+// first, but a guest that carried a match on hosts it from its own.
+const hostSeat = () => (session?.role === 'host' ? session.host.seat : session?.hostSeat ?? 0);
+// A host that reopened a saved match, or carried one on from the guest's
+// phone, holds every move until the other phone can find it, so that two
+// phones never play on with two copies of one match.
+const opening = () => isHost() && Boolean(session.held);
 
 const isAi = side => Boolean(match.players[side].ai);
 // In a Wi-Fi game each phone calls its own player "You".
@@ -155,12 +168,12 @@ const hintsOn = () => (wifiGame() ? match.rules.hints : settings.hints);
 // The side that must move now.
 const actor = () => (match?.phase === 'play' ? match.turn : null);
 
-const canAct = () => actor() !== null && !isAi(actor()) && !show && (!wifiGame() || (actor() === me && !sent && !linkDown()));
+const canAct = () => actor() !== null && !isAi(actor()) && !show && (!wifiGame() || (actor() === me && !sent && !linkDown() && !opening()));
 
 // The side the host may act for: the other phone's, when it is out of touch
 // and must move.
 function standIn() {
-  if (!isHost() || show || standing) return null;
+  if (!isHost() || show || standing || opening()) return null;
   const side = actor();
   return side !== null && side !== me && away[side] ? side : null;
 }
@@ -300,7 +313,7 @@ function render() {
     box.classList.toggle('active', now === side);
     // A Wi-Fi player whose phone is out of touch is dimmed; on a guest's
     // phone, the host when the link to it has gone.
-    box.classList.toggle('away', wifiGame() && (Boolean(away[side]) || (side === 0 && linkDown())));
+    box.classList.toggle('away', wifiGame() && (Boolean(away[side]) || (side === hostSeat() && linkDown())));
   });
 
   drawDiscs();
@@ -323,6 +336,10 @@ function render() {
   $('btn-undo').hidden = !match.rules.undo;
   $('btn-undo').disabled = !canUndo();
   $('btn-sound').setAttribute('aria-pressed', settings.sound);
+  // Both phones in a Wi-Fi match can show its code, for a phone to come back
+  // in; the button warns while either is out of touch.
+  $('btn-game-code').hidden = !liveWifi();
+  $('btn-game-code').classList.toggle('warn', liveWifi() && (linkDown() || away.some(Boolean) || (isHost() && !session.room)));
 
   // A match's end is shown once its last move has been, and a win once it has
   // been celebrated. The box can be put aside to look at the board.
@@ -342,8 +359,11 @@ function gameText() {
 function promptText() {
   if (show) return [show.prompt ?? '', false];
   if (wifiGame() && match.phase !== 'over') {
-    const host = match.players[0].name;
-    if (linkDown()) return [`Lost touch with ${host}'s phone. Trying again…`, true];
+    const host = match.players[hostSeat()].name;
+    if (linkDown()) {
+      if (Date.now() - session.lostAt >= LOST_HINT_MS) return [`Still trying to reach ${host}'s phone. If it is gone for good, tap the Wi-Fi button at the top to host the match from this phone.`, true];
+      return [`Lost touch with ${host}'s phone. Trying again…`, true];
+    }
     if (sent) return ['Sent. Waiting for the host…', false];
     if (isHost() && !session.room) return session.trouble ? [`${session.trouble} Trying again…`, true] : ['Opening the game to the other phone…', false];
     if (notice) return [notice, true];
@@ -377,7 +397,7 @@ function thinkingText(side) {
 function mainButton() {
   const side = standIn();
   if (side !== null) return [`Play for ${nameOf(side)}`, true];
-  if (match.phase === 'between') return ['Next game', !sent && !linkDown() && !show];
+  if (match.phase === 'between') return ['Next game', !sent && !linkDown() && !show && !opening()];
   if (match.phase === 'over' && looking) return ['See results', true];
   return [null, false];
 }
@@ -393,7 +413,7 @@ function resultHtml() {
   const row = match.mode === 'ai' ? stats.ai[match.difficulty] : null;
   // Only the host of a Wi-Fi game can start the next match.
   const again = isGuest()
-    ? `<p class="muted">Waiting for ${escapeHtml(match.players[0].name)} to start another match.</p>`
+    ? `<p class="muted">Waiting for ${escapeHtml(match.players[hostSeat()].name)} to start another match.</p>`
     : '<button class="btn primary" data-do="again">Play again</button>';
   const back = canUndo() ? '<button class="btn" data-do="takeback">Take back</button>' : '';
   return `
@@ -696,7 +716,8 @@ function settle(before) {
   sentColumn = null;
   looking = false;
   messages = describe(match.events);
-  if (!isGuest()) store(GAME_KEY, match.phase === 'over' ? null : match);
+  if (wifiGame()) saveRecovery();
+  else store(GAME_KEY, match.phase === 'over' ? null : match);
   if (match.phase === 'play') undoStats = null;
   else if (before.phase === 'play') record();
   if (isHost()) session.host.share(match);
@@ -732,6 +753,60 @@ function record() {
   if (match.mode === 'ai') undoStats = JSON.stringify(stats);
   recordGame(stats, match);
   store(STATS_KEY, stats);
+}
+
+// This phone's copy of its Wi-Fi match, kept after every move so that the
+// match can go on if a phone is lost: on the host the whole match, on the
+// guest the match as it was sent, which is all of it too. A finished match
+// keeps no copy.
+function saveRecovery() {
+  if (!liveWifi()) return;
+  if (match.phase === 'over') {
+    store(RECOVERY_KEY, null);
+    return;
+  }
+  const guest = session.role === 'guest';
+  store(RECOVERY_KEY, {
+    v: 1,
+    code: session.code,
+    role: session.role,
+    seat: me,
+    hostSeat: hostSeat(),
+    name: match.players[me].name,
+    token: guest ? wifiToken() : null,
+    game: match,
+    backup: null,
+    saved: Date.now(),
+  });
+}
+
+// The recovery copy, if there is one for a match still being played that is
+// not too old.
+function loadRecovery() {
+  const saved = load(RECOVERY_KEY);
+  const usable =
+    saved?.v === 1 &&
+    (saved.role === 'host' || saved.role === 'guest') &&
+    typeof saved.code === 'string' &&
+    saved.code.length === CODE_LENGTH &&
+    saved.game?.v === 1 &&
+    saved.game.mode === 'net' &&
+    saved.game.phase !== 'over' &&
+    Array.isArray(saved.game.board) &&
+    Number.isInteger(saved.seat) &&
+    Boolean(saved.game.players?.[saved.seat]) &&
+    Date.now() - saved.saved < RECOVERY_MS;
+  if (saved && !usable) store(RECOVERY_KEY, null);
+  return usable ? saved : null;
+}
+
+// Which save Resume on the menu goes back to: in Wi-Fi mode the recovery
+// copy of a Wi-Fi match, otherwise (or with none) the saved match.
+function menuSave() {
+  const wifi = settings.mode === 'net' ? loadRecovery() : null;
+  if (wifi) return { wifi };
+  const saved = load(GAME_KEY);
+  return { local: saved?.v === 1 && saved.phase !== 'over' && saved.mode !== 'net' && Array.isArray(saved.board) ? saved : null };
 }
 
 // A win by a person is celebrated before the box appears: fireworks and
@@ -858,7 +933,7 @@ function onMain() {
     return;
   }
   if (match.phase === 'between') {
-    if (!sent && !linkDown()) act({ t: 'next', game: match.gameNo });
+    if (!sent && !linkDown() && !opening()) act({ t: 'next', game: match.gameNo });
     return;
   }
   const side = standIn();
@@ -986,7 +1061,21 @@ async function keepAwake(on) {
   askingLock = false;
 }
 
-document.addEventListener('visibilitychange', () => keepAwake(awakeWanted()));
+// Back on the page (shown again, back from the browser's history, or back
+// online), whose timers may have slept: the links are checked and the host
+// dialled again at once, rather than at the next try.
+function wakeUp() {
+  if (!session) return;
+  wake();
+  if (session.role === 'guest') session.guest.nudge();
+}
+
+document.addEventListener('visibilitychange', () => {
+  keepAwake(awakeWanted());
+  if (document.visibilityState === 'visible') wakeUp();
+});
+addEventListener('pageshow', event => event.persisted && wakeUp());
+addEventListener('online', wakeUp);
 
 // Hosting and joining need a name, which the other phone sees.
 function needName() {
@@ -1009,15 +1098,18 @@ function storeWifi() {
   store(WIFI_KEY, session ? { role: session.role, code: session.code } : null, true);
 }
 
-// Ends this phone's part in the Wi-Fi game. The host's ends it for both; a
-// guest gives up its seat, which the host keeps in case it comes back.
+// Ends this phone's part in the Wi-Fi game. The host's ends it for both,
+// and its recovery copy goes; a guest gives up its seat, which the host
+// keeps in case it comes back, and keeps its copy for coming back with.
 function endWifi() {
   if (!session) return;
   stopAi();
   const ending = session;
   session = null;
   storeWifi();
+  clearTimeout(lostTimer);
   if (ending.role === 'host') {
+    store(RECOVERY_KEY, null);
     // The room outlasts the goodbye a moment: closing it hangs up at once.
     ending.host.close('ended');
     setTimeout(() => ending.room?.close(), 1000);
@@ -1045,7 +1137,7 @@ function leaving(action) {
   const hosting = session.role === 'host';
   confirmFirst(
     hosting ? 'End the Wi-Fi game?' : 'Leave the Wi-Fi game?',
-    hosting ? 'The other phone will be told that it has ended.' : 'Your seat is kept: join again with the same name to take it back.',
+    hosting ? 'The other phone will be told that it has ended.' : 'Your seat is kept: Rejoin on the menu takes it back.',
     hosting ? 'End it' : 'Leave',
     () => {
       endWifi();
@@ -1073,37 +1165,131 @@ function hostGame() {
 
 // Opens the room for `attempt`, a host's session: under its code when it has
 // one (a saved match), otherwise a new one. During a match a failure is tried
-// again; in the box, Try again does that.
+// again; in the box, Try again does that. A match's code still held by
+// another phone may mean that phone is hosting the match now (the guest
+// carried it on while this one was away): this phone then joins it.
 async function reopen(attempt) {
   try {
-    const room = await openRoom({ code: attempt.code || null, onlink: link => attempt.host.attach(link) });
+    const room = await openRoom({ code: attempt.code || null, onlink: link => attempt.host.attach(link), onlost: () => lostRoom(attempt) });
     if (session !== attempt) {
       room.close();
       return;
     }
-    Object.assign(attempt, { room, code: room.code, trouble: '' });
+    Object.assign(attempt, { room, code: room.code, trouble: '', held: false });
     if (wifiGame() && match.net) match.net.code = room.code;
     storeWifi();
+    if (wifiGame()) saveRecovery();
   } catch (error) {
     if (session !== attempt) return;
-    attempt.trouble = error.message;
-    if (wifiGame() && attempt.host.started) setTimeout(() => session === attempt && reopen(attempt), 5000);
+    attempt.trouble = error.taken ? `Another phone has game ${attempt.code} open, or still holds it.` : error.message;
+    if (wifiGame() && attempt.host.started) {
+      drawWifi();
+      if (!$('table').hidden) render();
+      if (error.taken && (await joinInstead(attempt))) return;
+      if (session !== attempt) return;
+      setTimeout(() => session === attempt && reopen(attempt), 5000);
+    }
   }
   drawWifi();
   if (match && !$('table').hidden) render();
 }
 
-// A Wi-Fi match saved on the host's phone: its code is opened again, and the
-// other phone, which keeps trying, comes back by itself.
+// The server gave this host's code to another phone while this one was
+// away from it, most likely because the guest has carried the match on. If
+// so this phone joins that match; if nobody answers, the room keeps trying
+// to get its code back.
+function lostRoom(attempt) {
+  if (session !== attempt || !wifiGame() || !attempt.host.started || attempt.probing || Date.now() - (attempt.probed ?? 0) < 20000) return;
+  attempt.probed = Date.now();
+  joinInstead(attempt);
+}
+
+// Whether another phone is hosting this match under its code: if a host
+// answers with this very match, this phone joins it as the guest (taking
+// its own seat back by name), and the host's copy of the match takes the
+// place of this phone's. Otherwise this phone goes on as it was.
+async function joinInstead(attempt) {
+  if (session !== attempt || !wifiGame() || attempt.probing) return false;
+  attempt.probing = true;
+  const seat = attempt.host.seat;
+  let first = null;
+  let joined = null;
+  const guest = createGuest({
+    name: match.players[seat].name,
+    token: wifiToken(),
+    version: VERSION,
+    connect: () => joinRoom(attempt.code),
+    onmessage: message => {
+      if (joined && session === joined) guestHeard(message);
+      else first ??= message;
+    },
+    onlink: up => joined && session === joined && guestLink(up),
+  });
+  try {
+    await guest.join();
+  } catch {
+    attempt.probing = false;
+    return false;
+  }
+  attempt.probing = false;
+  if (session !== attempt || !wifiGame() || first?.t !== 'state' || first.game.id !== match.id) {
+    guest.stop();
+    return false;
+  }
+  stopAi();
+  standing = false;
+  if (show) {
+    clearTimeout(show.timer);
+    show = null;
+  }
+  stopParty();
+  attempt.room?.close();
+  joined = { role: 'guest', guest, code: attempt.code, players: null, hostSeat: seat, lostAt: 0 };
+  session = joined;
+  storeWifi();
+  away = [];
+  sent = false;
+  sentColumn = null;
+  inbox = [];
+  match = null; // the host's copy comes in its place
+  guestHeard(first);
+  return true;
+}
+
+// A Wi-Fi match saved on the host's phone, or carried on from the guest's:
+// its code is opened again, and the other phone, which keeps trying, comes
+// back by itself. Nobody moves until it can.
 function resumeHosting(saved) {
   const seats = saved.net?.seats ?? saved.players.map(player => ({ name: player.name, token: null }));
-  const host = createHost({ name: saved.players[0].name, version: VERSION, seats, onmove: hostMove, onchange: hostChanged });
-  session = { role: 'host', host, room: null, code: saved.net?.code ?? '', trouble: '' };
-  me = 0;
+  const seat = Math.max(0, seats.findIndex(each => each.me));
+  const host = createHost({ name: saved.players[seat].name, version: VERSION, seats, onmove: hostMove, onchange: hostChanged });
+  session = { role: 'host', host, room: null, code: saved.net?.code ?? '', trouble: '', held: true };
+  me = host.seat;
   away = host.away();
   start(saved);
   storeWifi();
   reopen(session);
+}
+
+// Host from this phone, for a guest whose host's phone is gone: the match
+// goes on from this phone's own copy, under the same code. Asked first.
+function takeOver() {
+  if (!isGuest() || session.guest.connected) return;
+  const owner = match.players[hostSeat()].name;
+  confirmFirst(
+    'Host the match from this phone?',
+    `Only if ${owner}'s phone can't come back. It can find this one by the same code, ${session.code}, and ${owner} can join again as a player.`,
+    'Host it',
+    () => {
+      if (!isGuest() || session.guest.connected) return;
+      const full = restoreGame(match);
+      session.guest.stop();
+      clearTimeout(lostTimer);
+      full.net = { code: session.code, seats: full.players.map((player, seat) => ({ name: player.name, token: null, ...(seat === me ? { me: true } : {}) })) };
+      hideWifi();
+      resumeHosting(full);
+    },
+  );
 }
 
 // The other phone joined, came back or dropped out. The lobby shows it; in a
@@ -1113,7 +1299,7 @@ function hostChanged() {
   if (wifiGame() && session.host.started) {
     away = session.host.away();
     match.net = { code: session.code, seats: session.host.saved() };
-    if (match.phase !== 'over') store(GAME_KEY, match);
+    saveRecovery();
     session.host.share(match);
     if (!$('table').hidden) render();
   }
@@ -1147,7 +1333,7 @@ function startWifiGame() {
   const players = session.host.begin();
   const next = newMatch({ mode: 'net', target: settings.target, first: 'turns', starter, hints: settings.hints, players });
   next.net = { code: session.code, seats: session.host.saved() };
-  me = 0;
+  me = session.host.seat;
   away = session.host.away();
   hideWifi();
   start(next, true);
@@ -1161,8 +1347,9 @@ function hostAgain() {
 }
 
 // Join a game: the box asks for the code. A shared link brings its code,
-// and then joins straight away.
-function openJoin(code = '') {
+// and then joins straight away. `persist` keeps trying until the host
+// answers, for a tab coming back to a game it was in.
+function openJoin(code = '', persist = false) {
   if (!cleanName(settings.wifiName)) {
     waitingCode = code;
     needName();
@@ -1172,15 +1359,21 @@ function openJoin(code = '') {
   leaving(() => {
     showWifi('join');
     $('join-code').value = cleanCode(code);
-    if (code) joinGame();
+    if (code) joinGame(persist);
   });
 }
 
-async function joinGame() {
+async function joinGame(persist = false) {
   if (session) return;
   const code = cleanCode($('join-code').value);
   if (code.length !== CODE_LENGTH) {
     wifiStatus(`A code has ${CODE_LENGTH} letters.`, true);
+    return;
+  }
+  // The code of a match this phone was in: back to its seat, with its copy.
+  const saved = loadRecovery();
+  if (saved?.role === 'guest' && saved.code === code) {
+    rejoin(saved);
     return;
   }
   const guest = createGuest({
@@ -1188,12 +1381,14 @@ async function joinGame() {
     token: wifiToken(),
     version: VERSION,
     connect: () => joinRoom(code),
+    persist,
     onmessage: guestHeard,
     onlink: guestLink,
   });
-  const attempt = { role: 'guest', guest, code, players: null };
+  const attempt = { role: 'guest', guest, code, players: null, hostSeat: null, lostAt: 0 };
   session = attempt;
   keepAwake(true);
+  if (persist) storeWifi();
   wifiStatus('');
   try {
     await guest.join();
@@ -1208,6 +1403,47 @@ async function joinGame() {
   if (session === attempt) storeWifi();
 }
 
+// Back to a Wi-Fi match this phone was in as the guest, from its recovery
+// copy: the table shows the match as it was while the phone keeps trying to
+// reach the host, however long that takes, as the same player (by the token
+// and seat name kept with the copy). The host's next state takes its place.
+function rejoin(saved) {
+  hideWifi();
+  store(TOKEN_KEY, saved.token, true);
+  const guest = createGuest({
+    name: saved.name,
+    token: saved.token,
+    version: VERSION,
+    connect: () => joinRoom(saved.code),
+    persist: true,
+    onmessage: guestHeard,
+    onlink: guestLink,
+  });
+  const attempt = {
+    role: 'guest',
+    guest,
+    code: saved.code,
+    players: saved.game.players.map(player => ({ name: player.name, here: true })),
+    hostSeat: saved.hostSeat ?? 0,
+    lostAt: Date.now(),
+  };
+  session = attempt;
+  me = saved.seat;
+  away = [];
+  storeWifi();
+  start(saved.game);
+  noteLost();
+  guest.join().catch(error => {
+    if (session !== attempt) return;
+    // The host ended the match, or turned this phone away for good.
+    const owner = match.players[hostSeat()].name;
+    if (error.closed) store(RECOVERY_KEY, null);
+    endWifi();
+    showMenu();
+    showWifi('ended', error.closed ? `${owner} ended the game.` : error.message);
+  });
+}
+
 // What the host sends a guest.
 function guestHeard(message) {
   if (session?.role !== 'guest') return;
@@ -1216,6 +1452,7 @@ function guestHeard(message) {
     // After a match, its results stay on screen until the host starts the next.
     if (wifiGame()) return;
     me = message.seat;
+    session.hostSeat = message.host ?? 0;
     if (!wifiBox) showWifi('join');
     drawWifi();
   } else if (message.t === 'state') {
@@ -1229,7 +1466,8 @@ function guestHeard(message) {
     if (match && !$('table').hidden) render();
   } else {
     // The host ended the game, or would not take this phone back.
-    const host = session.players?.[0]?.name ?? 'The host';
+    const host = (wifiGame() ? match.players[hostSeat()].name : session.players?.[hostSeat()]?.name) ?? 'The host';
+    if (message.t === 'closed') store(RECOVERY_KEY, null);
     endWifi();
     showMenu();
     showWifi('ended', message.t === 'closed' ? `${host} ended the game.` : deniedText(message, VERSION));
@@ -1239,24 +1477,38 @@ function guestHeard(message) {
 // The match as the host sends it. A new one starts here; the one already here
 // moves on as if the move were made on this phone; one this phone has already
 // only says who is there. A phone that arrives at a finished game, having
-// reloaded or lost touch, has not counted it yet.
-function guestState({ seat, game: next, away: gone }) {
+// reloaded or lost touch, has not counted it yet. The guest's copy is kept
+// after each. A guest that has carried the match on is now its host, and
+// the other phone is told.
+function guestState({ seat, host = 0, game: next, away: gone }) {
+  const before = session.hostSeat;
+  const told = before !== null && before !== host && next.players[host] ? `${host === seat ? 'You are' : `${next.players[host].name} is`} hosting the match now.` : '';
+  session.hostSeat = host;
   me = seat;
   away = gone;
   if (!wifiGame() || match.id !== next.id) {
-    hideWifi();
+    if (wifiBox !== 'game') hideWifi();
     start(next, next.events.some(event => event.type === 'start'));
     if (match.phase !== 'play') record();
+    if (told) {
+      messages = [...messages, told];
+      render();
+    }
+    drawWifi();
     return;
   }
   if (sameState(match, next)) {
+    saveRecovery();
+    if (told && !show) messages = [...messages, told];
     if (!$('table').hidden) render();
+    drawWifi();
     return;
   }
-  const before = snapshot();
+  const snap = snapshot();
   match = next;
   sent = false;
-  settle(before);
+  settle(snap);
+  drawWifi();
 }
 
 // The link to the host went, or came back. A move sent just before it went
@@ -1266,12 +1518,30 @@ function guestLink(up) {
     sent = false;
     sentColumn = null;
   }
+  if (session?.role === 'guest') {
+    if (up) {
+      session.lostAt = 0;
+      clearTimeout(lostTimer);
+    } else {
+      session.lostAt = Date.now();
+      noteLost();
+    }
+  }
   if (match && !$('table').hidden) render();
   drawWifi();
 }
 
-// Resume on the menu: back to the Wi-Fi game this phone is in, or else the
-// saved match, which for a Wi-Fi game's host opens its code again.
+// A guest out of touch for a while is told it can host the match instead.
+function noteLost() {
+  clearTimeout(lostTimer);
+  lostTimer = setTimeout(() => {
+    if (match && !$('table').hidden) render();
+    drawWifi();
+  }, LOST_HINT_MS + 100);
+}
+
+// Resume on the menu: back to the Wi-Fi game this phone is in; or to a Wi-Fi
+// match it was in, hosting it again or rejoining it; or else the saved match.
 function resume() {
   if (liveWifi()) {
     $('menu').hidden = true;
@@ -1280,22 +1550,23 @@ function resume() {
     keepAwake(true);
     return;
   }
-  const saved = load(GAME_KEY);
-  if (saved?.v !== 1) return;
-  if (saved.mode === 'net') resumeHosting(saved);
-  else start(saved);
+  const { wifi, local } = menuSave();
+  if (wifi?.role === 'host') resumeHosting(wifi.game);
+  else if (wifi) rejoin(wifi);
+  else if (local) start(local);
 }
 
 // The address that opens this game's Join box, sent with the phone's own
-// Share sheet, or else copied.
+// Share sheet, or else copied. Either phone in the match can send it.
 async function shareLink() {
-  if (session?.role !== 'host' || !session.code) return;
+  if (!session?.code) return;
   const url = new URL(location.pathname, location.origin);
   url.searchParams.set('join', session.code);
   const net = new URLSearchParams(location.search).get('net');
   if (net) url.searchParams.set('net', net);
   try {
-    if (navigator.share) await navigator.share({ title: 'Connect Four', text: `Join my Connect Four game: the code is ${session.code}.`, url: url.href });
+    const whose = session.role === 'host' ? 'my' : 'our';
+    if (navigator.share) await navigator.share({ title: 'Connect Four', text: `Join ${whose} Connect Four game: the code is ${session.code}.`, url: url.href });
     else {
       await navigator.clipboard.writeText(url.href);
       wifiStatus('Link copied. Paste it into a message to the other player.');
@@ -1305,8 +1576,9 @@ async function shareLink() {
   }
 }
 
-// The Wi-Fi box: the host's code and lobby, a guest's join and wait, or why
-// a Wi-Fi game ended.
+// The Wi-Fi box: the host's code and lobby, a guest's join and wait, why a
+// Wi-Fi game ended, or ('game') a match's code and who is in touch, which
+// either phone in the match can show.
 function showWifi(kind, text = '') {
   wifiBox = kind;
   wifiNote = { text, warn: kind === 'ended' };
@@ -1326,20 +1598,40 @@ function wifiStatus(text, warn = false) {
 }
 
 // Cancel (or Leave) gives up the lobby and goes to the menu; after a Wi-Fi
-// game has ended, OK goes there too.
+// game has ended, OK goes there too. The code box only closes.
 function cancelWifi() {
-  const ended = wifiBox === 'ended';
+  const kind = wifiBox;
   hideWifi();
-  if (!ended) endWifi();
+  if (kind === 'game') return;
+  if (kind !== 'ended') endWifi();
   showMenu();
+}
+
+// The code box's status line: whether the other phone is in touch, as this
+// phone sees it.
+function gameStatus() {
+  const other = 1 - me;
+  if (isHost()) {
+    if (!session.room) return [session.trouble ? `${session.trouble} Trying again…` : 'Opening the game to the other phone…', Boolean(session.trouble)];
+    return away[other] ? [`${match.players[other].name}'s phone is out of touch.`, true] : ['Both phones are in touch.', false];
+  }
+  const owner = match.players[hostSeat()].name;
+  if (linkDown()) return [`Lost touch with ${owner}'s phone. Trying again… If it is gone for good, this phone can host the match instead.`, true];
+  return [`In touch with ${owner}'s phone.`, false];
 }
 
 function drawWifi() {
   if (!wifiBox) return;
-  const hosting = wifiBox === 'host' && session?.role === 'host';
-  const guest = wifiBox === 'join' && session?.role === 'guest' ? session.guest : null;
-  const players = hosting ? session.host.players() : guest ? session.players : null;
-  const owner = players?.[0]?.name ?? 'the host';
+  if (wifiBox === 'game' && !liveWifi()) {
+    hideWifi();
+    return;
+  }
+  const inGame = wifiBox === 'game';
+  const asHost = session?.role === 'host';
+  const hosting = wifiBox === 'host' && asHost;
+  const guest = (wifiBox === 'join' || inGame) && session?.role === 'guest' ? session.guest : null;
+  const players = inGame ? (asHost ? session.host.players() : session.players) : hosting ? session.host.players() : guest ? session.players : null;
+  const owner = players?.[hostSeat()]?.name ?? 'the host';
   let title = 'Wi-Fi game';
   let text = '';
   let { text: status, warn } = wifiNote;
@@ -1349,6 +1641,12 @@ function drawWifi() {
   if (wifiBox === 'ended') {
     goLabel = 'OK';
     cancel = null;
+  } else if (inGame) {
+    text = 'To bring a phone back in, choose Wi-Fi on it, tap Join a game and enter:';
+    listed = true;
+    goLabel = 'Close';
+    cancel = null;
+    if (!status) [status, warn] = gameStatus();
   } else if (wifiBox === 'host') {
     title = 'Host a game';
     if (hosting && session.room) {
@@ -1379,16 +1677,20 @@ function drawWifi() {
   $('wifi-title').textContent = title;
   $('wifi-text').textContent = text;
   $('wifi-text').hidden = !text;
-  const code = hosting && session.room ? session.code : '';
+  const code = (hosting && session.room) || inGame ? session.code : '';
   $('wifi-code').hidden = !code;
   $('wifi-code').innerHTML = [...code].map(letter => `<span>${letter}</span>`).join('');
   $('wifi-code').setAttribute('aria-label', `Code ${[...code].join(' ')}`);
   $('btn-share').hidden = !code;
   $('join-code').hidden = !(wifiBox === 'join' && !guest);
   $('wifi-players').hidden = !listed;
-  const mine = hosting ? 0 : me;
-  const entry = (player, seat) =>
-    `<li${player.here ? '' : ' class="away"'}><i class="side${seat}"></i><span>${escapeHtml(player.name)}${seat === mine ? ' <span class="muted">(you)</span>' : ''}</span></li>`;
+  // In a match the host's phone is marked, and dimmed on a guest out of touch.
+  const mine = asHost ? session.host.seat : me;
+  const entry = (player, seat) => {
+    const label = seat === mine ? '(you)' : inGame && seat === hostSeat() ? 'host' : '';
+    const here = player.here && !(inGame && seat === hostSeat() && linkDown());
+    return `<li${here ? '' : ' class="away"'}><i class="side${seat}"></i><span>${escapeHtml(player.name)}${label ? ` <span class="muted">${label}</span>` : ''}</span></li>`;
+  };
   $('wifi-players').innerHTML = listed ? players.map(entry).join('') : '';
   $('wifi-status').textContent = status;
   $('wifi-status').classList.toggle('warn', warn);
@@ -1397,6 +1699,7 @@ function drawWifi() {
   $('btn-wifi-go').disabled = goLabel === 'Start' && (players?.length ?? 0) < MAX_PLAYERS;
   $('btn-wifi-cancel').hidden = !cancel;
   $('btn-wifi-cancel').textContent = cancel ?? '';
+  $('btn-take-over').hidden = !(inGame && linkDown());
 }
 
 // ---- The keyboard's cursor ------------------------------------------------
@@ -1465,15 +1768,16 @@ function showMenu() {
   for (const field of document.querySelectorAll('[data-name]')) field.value = settings.names[Number(field.dataset.name)];
   $('wifi-name').value = settings.wifiName;
 
-  // Resume goes back to a Wi-Fi game this phone is in, or else to the saved match.
-  const saved = liveWifi() ? null : load(GAME_KEY);
-  const canResume = liveWifi() ? match.phase !== 'over' : saved?.v === 1 && saved.phase !== 'over' && Array.isArray(saved.board);
+  // Resume goes back to a Wi-Fi game this phone is in (its code shown, for
+  // telling a phone that has dropped out), to a Wi-Fi match it was in, or
+  // else to the saved match.
+  const { wifi, local } = liveWifi() ? {} : menuSave();
+  const canResume = liveWifi() ? match.phase !== 'over' : Boolean(wifi || local);
+  const length = saved => (saved.target > 1 ? ` (${saved.score.join('–')}, to ${saved.target})` : '');
   $('btn-resume').hidden = !canResume;
-  if (liveWifi()) $('btn-resume').textContent = 'Back to the Wi-Fi game';
-  else if (canResume) {
-    const what = saved.mode === 'net' ? 'Wi-Fi game' : saved.target > 1 ? 'match' : 'game';
-    $('btn-resume').textContent = `Resume ${what}${saved.target > 1 ? ` (${saved.score.join('–')}, to ${saved.target})` : ''}`;
-  }
+  if (liveWifi()) $('btn-resume').textContent = `Back to the Wi-Fi game ${session.code}`;
+  else if (wifi) $('btn-resume').textContent = `${wifi.role === 'host' ? 'Resume hosting' : 'Rejoin'} game ${wifi.code}${length(wifi.game)}`;
+  else if (local) $('btn-resume').textContent = `Resume ${local.target > 1 ? 'match' : 'game'}${length(local)}`;
   for (const id of ['btn-new', 'btn-host', 'btn-join']) $(id).classList.toggle('primary', !canResume);
 
   for (const id of ['table', 'gameover', 'confirm']) $(id).hidden = true;
@@ -1524,7 +1828,8 @@ function start(saved = null, fresh = !saved) {
     settle({ ...snapshot(), actor: null, ...(replaced ? { board: replaced } : {}) }); // a new match: whoever starts is told it is their turn
     return;
   }
-  if (!isGuest()) store(GAME_KEY, match.phase === 'over' ? null : match);
+  if (wifiGame()) saveRecovery();
+  else store(GAME_KEY, match.phase === 'over' ? null : match);
   if (isHost()) session.host.share(match);
   render();
   scheduleAi();
@@ -1585,8 +1890,14 @@ $('btn-host').addEventListener('click', hostGame);
 $('btn-join').addEventListener('click', () => openJoin(waitingCode));
 $('btn-share').addEventListener('click', shareLink);
 $('btn-wifi-cancel').addEventListener('click', cancelWifi);
+$('btn-take-over').addEventListener('click', () => {
+  hideWifi();
+  takeOver();
+});
+$('btn-game-code').addEventListener('click', () => showWifi('game'));
 $('btn-wifi-go').addEventListener('click', () => {
-  if (wifiBox === 'ended') cancelWifi();
+  if (wifiBox === 'game') hideWifi();
+  else if (wifiBox === 'ended') cancelWifi();
   else if (wifiBox === 'join') joinGame();
   else if (session?.role === 'host' && !session.room) {
     session.trouble = '';
@@ -1766,21 +2077,38 @@ document.addEventListener('keydown', event => {
 });
 
 startThinker();
+// Before 1.3.0 a Wi-Fi match was saved on the host's phone as the saved
+// match; it is now that phone's recovery copy, so that the two no longer
+// take each other's place.
+{
+  const old = load(GAME_KEY);
+  if (old?.mode === 'net') {
+    const seat = Math.max(0, old.net?.seats?.findIndex(each => each.me) ?? 0);
+    if (old.v === 1 && old.phase !== 'over' && old.net?.code && !load(RECOVERY_KEY)) {
+      store(RECOVERY_KEY, { v: 1, code: old.net.code, role: 'host', seat, hostSeat: seat, name: old.players[seat].name, token: null, game: old, backup: null, saved: Date.now() });
+    }
+    store(GAME_KEY, null);
+  }
+}
+
 showMenu();
 
 // A tab that was in a Wi-Fi game (reloaded, or brought back by the browser)
-// goes straight back to it. A shared link opens the Join box with its code.
+// goes straight back to it, a guest from its recovery copy if it has one,
+// trying until the host answers. A shared link opens the Join box with its
+// code, or rejoins the match this phone was in.
 {
   const was = load(WIFI_KEY, true);
-  const saved = load(GAME_KEY);
+  const saved = loadRecovery();
   const address = new URL(location.href);
   const code = cleanCode(address.searchParams.get('join') ?? '');
   if (address.searchParams.has('join')) {
     address.searchParams.delete('join');
     history.replaceState(null, '', address.href);
   }
-  if (was?.role === 'host' && saved?.v === 1 && saved.mode === 'net' && saved.phase !== 'over') resumeHosting(saved);
-  else if (was?.role === 'guest' && was.code) openJoin(was.code);
+  if (was?.role === 'host' && saved?.role === 'host') resumeHosting(saved.game);
+  else if (was?.role === 'guest' && was.code && saved?.role === 'guest' && saved.code === was.code) rejoin(saved);
+  else if (was?.role === 'guest' && was.code) openJoin(was.code, true);
   else if (code) {
     settings.mode = 'net';
     store(SETTINGS_KEY, settings);
